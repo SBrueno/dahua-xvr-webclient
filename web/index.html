@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WEB SERVICE</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<!-- LOGIN -->
+<div id="login" class="login-bg">
+  <div class="login-band"></div>
+  <form class="login-box" id="loginForm" autocomplete="on">
+    <div class="login-banner">
+      <span class="brand">XVR <small>WEB SERVICE</small></span>
+      <span class="lens"></span>
+    </div>
+    <div class="login-body">
+      <label>User Name:</label><input id="lgUser" name="username" autocomplete="username" required>
+      <label>Password:</label><input id="lgPass" name="password" type="password" autocomplete="current-password">
+      <label>Stream:</label>
+      <select id="lgStream"><option value="0">Main stream</option><option value="1">Sub stream</option></select>
+      <div class="login-btns"><button class="btn" type="submit">Login</button><button class="btn" type="reset">Cancel</button></div>
+      <div id="lgMsg" class="login-msg"></div>
+    </div>
+  </form>
+</div>
+
+<!-- MAIN -->
+<div id="main" hidden>
+  <header class="topbar">
+    <div class="logo">XVR<span>WEB SERVICE</span></div>
+    <nav id="tabs">
+      <button data-page="preview">PREVIEW</button>
+      <button data-page="playback">PLAYBACK</button>
+      <button data-page="alarm">ALARM<i id="alarmBadge" hidden></i></button>
+      <button data-page="setup">SETUP</button>
+      <button data-page="info">INFO</button>
+      <button data-page="logout">LOGOUT</button>
+    </nav>
+    <div class="clock"><span id="modeBadge" class="mode"></span><span id="clock"></span></div>
+  </header>
+  <div class="layout">
+    <aside id="side"></aside>
+    <main id="content"></main>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

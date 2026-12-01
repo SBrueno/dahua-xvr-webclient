@@ -1,0 +1,13 @@
+# build output
+dist/
+*.exe
+*.zip
+# runtime data – never commit (certificate key, audit log, local settings)
+nvrweb-data/
+nvrweb.json
+*.pem
+*.log
+go2rtc.yaml
+# test artefacts
+test/out/
+__pycache__/

@@ -1,0 +1,46 @@
+import sys, time
+from playwright.sync_api import sync_playwright
+B = sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:18888/'
+errs = []
+with sync_playwright() as p:
+    br = p.chromium.launch()
+    pg = br.new_page(viewport={'width': 1500, 'height': 860}, ignore_https_errors=True)
+    pg.on('console', lambda m: m.type in ('error','warning') and errs.append(m.type+': '+m.text))
+    pg.on('pageerror', lambda e: errs.append('PAGEERR ' + str(e)))
+    pg.goto(B); pg.wait_for_timeout(500)
+    pg.screenshot(path='out/s0_login.png')
+    # md5 parity with original firmware implementation
+    pg.fill('#lgUser', 'admin'); pg.fill('#lgPass', 'wrong'); pg.click('button[type=submit]'); pg.wait_for_timeout(500)
+    print('bad login msg:', pg.inner_text('#lgMsg'))
+    pg.fill('#lgPass', 'p@ss#1'); pg.click('button[type=submit]'); pg.wait_for_timeout(2500)
+    print('main visible:', pg.is_visible('#main'))
+    pg.screenshot(path='out/s1_preview.png')
+    pg.click('#tabs button[data-page=playback]'); pg.wait_for_timeout(300)
+    pg.click('text=Vereda'); pg.click('#side button:has-text("Search")'); pg.wait_for_timeout(1500)
+    pg.click('button:has-text("File list")'); pg.wait_for_timeout(300)
+    box = pg.query_selector('.tlwrap canvas').bounding_box()
+    pg.mouse.click(box['x'] + 70 + (box['width'] - 74) * (9.25 / 24), box['y'] + 25); pg.wait_for_timeout(1500)
+    pg.screenshot(path='out/s2_playback.png')
+    pg.click('#tabs button[data-page=setup]'); pg.wait_for_timeout(800)
+    pg.click('#side button:has-text("Motion detect")'); pg.wait_for_timeout(800)
+    pg.screenshot(path='out/s3_setup.png')
+    sv = pg.query_selector('button:has-text("Save")')
+    print('Save disabled:', sv.is_disabled())
+    if not sv.is_disabled(): sv.click(); pg.wait_for_timeout(400)
+    pg.click('#tabs button[data-page=info]'); pg.wait_for_timeout(1000)
+    pg.screenshot(path='out/s4_info.png')
+    pg.click('#side button:has-text("SECURITY CHECK")'); pg.wait_for_timeout(1500); pg.screenshot(path='out/s7_security.png')
+    fix = pg.query_selector('table.sec button:not([disabled])')
+    print('fix buttons enabled:', bool(fix), '| badge:', pg.inner_text('#modeBadge'))
+    if fix: fix.click(); pg.wait_for_timeout(800); print('toast:', pg.inner_text('#toast'))
+    pg.click('#side button:has-text("HDD")'); pg.wait_for_timeout(800); pg.screenshot(path='out/s5_hdd.png')
+    pg.click('#side button:has-text("LOG")'); pg.wait_for_timeout(800)
+    pg.click('#tabs button[data-page=alarm]'); pg.wait_for_timeout(5000)
+    pg.screenshot(path='out/s6_alarm.png')
+    print('alarm rows:', pg.eval_on_selector_all('#evBody tr', 'r=>r.length'), pg.inner_text('#evStatus'))
+    import json, urllib.request
+    
+    pg.click('#tabs button[data-page=logout]'); pg.wait_for_timeout(500)
+    print('login visible after logout:', pg.is_visible('#login'))
+    br.close()
+print('ERRORS:', *errs, sep='\n  ')
