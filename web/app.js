@@ -12,6 +12,8 @@ const h = (tag, attrs = {}, ...kids) => {
   for (const k of kids.flat()) if (k != null && k !== false) e.append(k.nodeType ? k : document.createTextNode(k));
   return e;
 };
+// append children, skipping null/false (optional elements)
+const put = (el, ...kids) => el.append(...kids.filter(k => k != null && k !== false));
 const pad = n => String(n).padStart(2, '0');
 const fmtDate = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const fmtDT = d => `${fmtDate(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
@@ -93,23 +95,27 @@ async function rpcOk(method, params, object) {
   return j;
 }
 
-async function login(user, pass) {
+// performs the 2-step login and returns the new session id (does not touch the app's own session)
+async function loginRaw(user, pass) {
   const clientType = 'Dahua3.0-Web3.0';
   const r1 = await post('/RPC2_Login', { method: 'global.login', params: { userName: user, password: '', clientType }, id: reqId++ });
-  S.session = r1.session;
+  let sess = r1.session;
   const p = r1.params || {};
-  if (r1.result) return true; // device without challenge
+  if (r1.result) return sess; // device without challenge
   if (!(r1.error && r1.error.code === 268632079)) throw new Error(r1.error?.message || `Login refused (${r1.error?.code})`);
   const enc = p.encryption || 'Default';
   const r2 = await post('/RPC2_Login', {
-    method: 'global.login', session: S.session, id: reqId++,
+    method: 'global.login', session: sess, id: reqId++,
     params: { userName: user, password: authHash(user, pass, enc, p.realm || '', p.random || ''), clientType, authorityType: enc, passwordType: enc }
   });
   if (!r2.result) {
     const extra = r2.params?.remainLockSecond ? ` (locked ${r2.params.remainLockSecond}s)` : '';
     throw new Error((r2.error?.message || `Login failed (code ${r2.error?.code})`) + extra);
   }
-  if (r2.session) S.session = r2.session;
+  return r2.session || sess;
+}
+async function login(user, pass) {
+  S.session = await loginRaw(user, pass);
   const sec = location.protocol === 'https:' ? '; Secure' : '';
   document.cookie = `DhWebClientSessionID=${S.session}; path=/; SameSite=Strict${sec}`;
   return true;
@@ -608,21 +614,12 @@ pages.setup = () => {
     if (name === '_custom') return custom();
     configEditor(name, label);
   }
-  async function users() {
-    const p = h('div', { class: 'panel' }, 'Loading…'); content('USERS', p);
-    try {
-      const r = await rpcOk('userManager.getUserInfoAll', '');
-      const us = r.params?.users || [];
-      p.innerHTML = ''; p.append(h('table', { class: 'grid' }, h('tr', {}, ...['Name', 'Group', 'Memo', 'Reserved'].map(t => h('th', {}, t))),
-        ...us.map(u => h('tr', {}, h('td', {}, u.Name), h('td', {}, u.Group), h('td', {}, u.Memo || ''), h('td', {}, u.Reserved ? 'yes' : '')))),
-        h('p', { class: 'muted' }, 'Tip: create a user with only "Live" and "Playback" rights on the recorder and use it here instead of admin.'));
-    } catch (e) { p.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
-  }
+  async function users() { return userManagerPage(); }
   function maint() {
     const p = h('div', { class: 'panel' });
     const devT = h('b', {}, '…');
     content('MAINTENANCE', p);
-    p.append(h('div', { class: 'kv' }, h('div', {}, 'Recorder time'), devT, h('div', {}, 'This PC time'), h('div', {}, fmtDT(new Date()))),
+    put(p, h('div', { class: 'kv' }, h('div', {}, 'Recorder time'), devT, h('div', {}, 'This PC time'), h('div', {}, fmtDT(new Date()))),
       h('div', { class: 'bar' },
         h('button', { class: 'btn', onclick: syncTime, disabled: ro(), title: ro() ? roTitle : '' }, 'Sync recorder time with this PC'),
         h('button', { class: 'btn danger', onclick: reboot, disabled: ro(), title: ro() ? roTitle : '' }, 'Reboot recorder')),
@@ -664,7 +661,7 @@ async function configEditor(name, label) {
       ta.addEventListener('change', () => { try { table = JSON.parse(ta.value); ta.style.outline = ''; } catch { ta.style.outline = '2px solid #b00'; } });
       body.append(ta);
     } else body.append(formFor(cur, v => { if (isArr) table[idx] = v; else table = v; }));
-    p.append(h('div', { class: 'bar' },
+    put(p, h('div', { class: 'bar' },
       h('button', { class: 'btn', onclick: save, disabled: ro(), title: ro() ? roTitle : 'Write to recorder' }, 'Save'),
       h('button', { class: 'btn', onclick: () => configEditor(name, label) }, 'Refresh'),
       h('button', { class: 'btn', onclick: loadDefault, disabled: ro(), title: ro() ? roTitle : '' }, 'Default'),
@@ -702,6 +699,145 @@ function formFor(obj, set, path = '') {
     } else wrap.append(h('div', { class: 'f' }, label, h('span', { class: 'muted' }, String(v))));
   }
   return wrap;
+}
+
+// ---------- USERS (Setup > System > Users)
+const authLabel = a => {
+  const m = /^(Monitor|Replay|PTZ|Backup|Record|Talk)_?0*(\d+)$/i.exec(a);
+  if (m) return ({ monitor: 'Live', replay: 'Playback', ptz: 'PTZ', backup: 'Backup', record: 'Record', talk: 'Talk' }[m[1].toLowerCase()]) + ' ' + chName(+m[2]);
+  return a.replace(/^Auth/, '').replace(/([a-z])([A-Z])/g, '$1 $2');
+};
+// password hash used for user management, as in the original interface (Global.getManagePassword)
+const manageHash = (name, pwd, enc, realm) =>
+  enc === 'Default' ? md5(`${name}:${realm}:${pwd}`) : enc === 'OldDigest' ? oldDigest(pwd) : enc === 'Basic' ? btoa(`${name}:${pwd}`) : pwd;
+
+async function userManagerPage() {
+  const p = h('div', { class: 'panel' }, 'Loading…'); content('USERS', p);
+  const um = {};
+  try {
+    const [usersR, groupsR, authR, encR, prodR, snR] = await Promise.all([
+      rpcOk('userManager.getUserInfoAll', ''), rpc('userManager.getGroupInfoAll', ''), rpc('userManager.getAuthorityList', ''),
+      rpc('Security.getEncryptInfo'), rpc('magicBox.getProductDefinition', { name: 'Encryption' }), rpc('magicBox.getSerialNo')]);
+    um.users = usersR.params?.users || [];
+    um.groups = groupsR.params?.group || groupsR.params?.groups || [];
+    const al = authR.params?.authorities || authR.params?.AuthorityList || (Array.isArray(authR.params) ? authR.params : []);
+    um.allAuth = al.map(x => typeof x === 'string' ? x : x.Name).filter(Boolean);
+    um.encrypted = !!(encR.result && encR.params && encR.params.pub);
+    um.enc = (prodR.result && prodR.params?.definition) || 'OldDigest';
+    um.realm = 'Login to ' + (snR.params?.sn || '');
+  } catch (e) { p.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+  const groupAuth = g => (um.groups.find(x => x.Name === g)?.AuthorityList) || um.allAuth;
+  const reservedName = n => /^(888888|666666|default)$/.test(n);
+  const canWrite = !ro() && !um.encrypted;
+  const why = um.encrypted ? 'This firmware requires encrypted user management – use the original interface' : roTitle;
+  const btn = (label, fn, extra = {}) => h('button', { class: 'btn' + (extra.cls ? ' ' + extra.cls : ''), disabled: extra.disabled || !canWrite, title: (extra.disabled || !canWrite) ? (extra.title || why) : '', onclick: fn }, label);
+  const form = h('div');
+  const render = () => {
+    p.innerHTML = '';
+    put(p, h('div', { class: 'bar' },
+      btn('Add user', () => editUser(null)),
+      h('button', { class: 'btn', onclick: userManagerPage }, 'Refresh'),
+      h('span', { class: 'muted' }, `Password format: ${um.enc}` + (um.encrypted ? ' (encrypted channel – not supported)' : ''))),
+      !canWrite ? h('p', { class: 'muted' }, '🔒 ' + why + '.') : null,
+      h('table', { class: 'grid' }, h('tr', {}, ...['Name', 'Group', 'Permissions', 'Memo', ''].map(t => h('th', {}, t))),
+        ...um.users.map(u => {
+          const self = u.Name === S.user, legacy = reservedName(u.Name);
+          return h('tr', {}, h('td', {}, u.Name, self ? ' (you)' : '', u.Reserved ? ' 🔒' : '', legacy ? ' ⚠ legacy' : ''), h('td', {}, u.Group),
+            h('td', {}, String((u.AuthorityList || []).length)), h('td', {}, u.Memo || ''),
+            h('td', {},
+              btn('Edit', () => editUser(u)), ' ',
+              btn('Password', () => passwordForm(u)), ' ',
+              h('button', { class: 'btn', title: 'Check that a password works for this user (counts as a login attempt)', onclick: () => testLogin(u.Name) }, 'Test login'), ' ',
+              btn('Delete', () => delUser(u), { cls: 'danger', disabled: self || u.Reserved, title: self ? 'You are logged in as this user' : 'Reserved account' })));
+        })), form);
+  };
+  const field = (label, el) => h('div', { class: 'f' }, h('span', {}, label), el);
+  function authBoxes(selected, group) {
+    const box = h('div', { class: 'authgrid' });
+    for (const a of groupAuth(group)) {
+      const cb = h('input', { type: 'checkbox', value: a }); cb.checked = selected.includes(a);
+      box.append(h('label', { class: 'chk2' }, cb, authLabel(a)));
+    }
+    return box;
+  }
+  const picked = box => [...box.querySelectorAll('input:checked')].map(c => c.value);
+  function editUser(u) {
+    const isNew = !u;
+    const name = h('input', { value: u?.Name || '', maxlength: 31 }); if (!isNew) name.disabled = true;
+    const pw = h('input', { type: 'password', autocomplete: 'new-password' }), pw2 = h('input', { type: 'password', autocomplete: 'new-password' });
+    const grp = h('select', {}, ...um.groups.map(g => h('option', { value: g.Name }, g.Name)));
+    grp.value = u?.Group || (um.groups.find(g => g.Name === 'user') ? 'user' : um.groups[0]?.Name || 'user');
+    const memo = h('input', { value: u?.Memo || '', maxlength: 31 });
+    let auth = authBoxes(u?.AuthorityList || groupAuth(grp.value), grp.value);
+    const authWrap = h('div', {}, auth);
+    grp.onchange = () => { auth = authBoxes(groupAuth(grp.value), grp.value); authWrap.replaceChildren(auth); };
+    const all = h('button', { class: 'btn', onclick: () => auth.querySelectorAll('input').forEach(c => c.checked = true) }, 'All');
+    const none = h('button', { class: 'btn', onclick: () => auth.querySelectorAll('input').forEach(c => c.checked = false) }, 'None');
+    const live = h('button', { class: 'btn', title: 'Only live view and playback', onclick: () => auth.querySelectorAll('input').forEach(c => c.checked = /^(Monitor|Replay)/i.test(c.value)) }, 'View only');
+    form.replaceChildren(h('div', { class: 'cfg' }, h('h3', {}, isNew ? 'Add user' : `Edit ${u.Name}`),
+      field('User name', name),
+      isNew ? field('Password', pw) : null, isNew ? field('Confirm password', pw2) : null,
+      field('Group', grp), field('Memo', memo),
+      h('div', { class: 'bar' }, h('b', {}, 'Permissions'), all, none, live), authWrap,
+      h('div', { class: 'bar' }, h('button', { class: 'btn', onclick: save }, isNew ? 'Create' : 'Save'), h('button', { class: 'btn', onclick: () => form.replaceChildren() }, 'Cancel'))));
+    form.scrollIntoView({ behavior: 'smooth' });
+    async function save() {
+      const n = name.value.trim();
+      if (!/^[A-Za-z0-9_@.\-]{1,31}$/.test(n)) return toast('User name: letters, digits, _ @ . - only (max 31)', true);
+      if (isNew && um.users.some(x => x.Name.toLowerCase() === n.toLowerCase())) return toast('That user already exists', true);
+      if (isNew && pw.value.length < 8) return toast('Password: at least 8 characters', true);
+      if (isNew && pw.value !== pw2.value) return toast('Passwords do not match', true);
+      const userObj = { Name: n, Group: grp.value, AuthorityList: picked(auth), Memo: memo.value, Reserved: false, Sharable: true };
+      try {
+        let r;
+        if (isNew) r = await rpc('userManager.addUser', { user: { ...userObj, Password: manageHash(n, pw.value, um.enc, um.realm) } });
+        else r = await rpc('userManager.modifyUser', { name: n, user: { ...u, ...userObj, Reserved: u.Reserved, Sharable: u.Sharable ?? true } });
+        if (!r.result) throw new Error(r.error?.message || `failed (code ${r.error?.code})`);
+        toast(isNew ? `User ${n} created – use "Test login" to check the password` : `User ${n} saved`);
+        userManagerPage();
+      } catch (e) { toast(e.message, true); }
+    }
+  }
+  function passwordForm(u) {
+    const old = h('input', { type: 'password', autocomplete: 'current-password' }), pw = h('input', { type: 'password', autocomplete: 'new-password' }), pw2 = h('input', { type: 'password', autocomplete: 'new-password' });
+    form.replaceChildren(h('div', { class: 'cfg' }, h('h3', {}, `Change password – ${u.Name}`),
+      field('Current password of ' + u.Name, old), field('New password', pw), field('Confirm new password', pw2),
+      u.Name === S.user ? h('p', { class: 'muted' }, 'This is your own account: video keeps using the old password until you log out and back in.') : null,
+      h('div', { class: 'bar' }, h('button', { class: 'btn', onclick: save }, 'Change password'), h('button', { class: 'btn', onclick: () => form.replaceChildren() }, 'Cancel'))));
+    form.scrollIntoView({ behavior: 'smooth' });
+    async function save() {
+      if (pw.value.length < 8) return toast('New password: at least 8 characters', true);
+      if (pw.value !== pw2.value) return toast('Passwords do not match', true);
+      const n = u.Name, H = (x, e) => manageHash(n, x, e, um.realm);
+      try {
+        const r = um.enc === 'Default'
+          ? await rpc('userManager.modifyPasswordByType', { name: n, pwd: H(pw.value, 'Default'), pwdOld: H(old.value, 'Default') + H(old.value, 'OldDigest'), type: 3 })
+          : await rpc('userManager.modifyPassword', { name: n, pwd: H(pw.value, um.enc), pwdOld: H(old.value, um.enc) });
+        if (!r.result) throw new Error(r.error?.message || `failed (code ${r.error?.code}) – is the current password right?`);
+        toast(`Password changed for ${n}`); form.replaceChildren();
+      } catch (e) { toast(e.message, true); }
+    }
+  }
+  async function delUser(u) {
+    if (!confirm(`Delete user "${u.Name}"? This cannot be undone.`)) return;
+    try { const r = await rpc('userManager.deleteUser', { name: u.Name }); if (!r.result) throw new Error(r.error?.message || 'failed'); toast(`User ${u.Name} deleted`); userManagerPage(); }
+    catch (e) { toast(e.message, true); }
+  }
+  function testLogin(n) {
+    const pw = h('input', { type: 'password', autocomplete: 'off' }), out = h('span');
+    form.replaceChildren(h('div', { class: 'cfg' }, h('h3', {}, `Test login – ${n}`),
+      h('p', { class: 'muted' }, 'Logs in once with this password and logs out immediately. A wrong password counts toward the recorder\'s 5-attempt lockout.'),
+      field('Password', pw), h('div', { class: 'bar' }, h('button', { class: 'btn', onclick: go }, 'Test'), h('button', { class: 'btn', onclick: () => form.replaceChildren() }, 'Close'), out)));
+    async function go() {
+      out.textContent = 'Testing…'; out.className = '';
+      try {
+        const sess = await loginRaw(n, pw.value);
+        await post('/RPC2', { method: 'global.logout', params: null, id: reqId++, session: sess }).catch(() => { });
+        out.textContent = '✔ Login works'; out.className = 'ok';
+      } catch (e) { out.textContent = '✘ ' + e.message; out.className = 'err'; }
+    }
+  }
+  render();
 }
 
 // ---------- INFO

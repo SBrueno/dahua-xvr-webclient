@@ -36,7 +36,7 @@ Other recorders with the same "WEB SERVICE" interface (Web 3.0 RPC2 API) will li
 | **Preview** | 1/4/9 split, main or sub stream, open/close per channel, double-click to maximise, mouse-wheel **digital zoom** with drag-to-pan, snapshot to PNG, full screen |
 | **Playback** | Day search, 24 h **timeline per channel** (green regular, yellow motion, red alarm), zoom down to 30 min, click to play up to 4 channels together, ±30 s jumps, file list with `.dav` download |
 | **Alarm** | Live event list (motion, video loss, tampering, alarm input, storage…), filters, sound and **desktop notifications**, unread badge on the tab, CSV export |
-| **Setup** | Editor for the recorder's configuration tables (channel names, encode, motion, network, schedule…) with Default / Copy to all / Raw JSON, time sync with PC, reboot. **Writes require admin mode.** |
+| **Setup** | Editor for the recorder's configuration tables (channel names, encode, motion, network, schedule…) with Default / Copy to all / Raw JSON, time sync with PC, reboot. **Users**: add, edit permissions (per channel live/playback/PTZ…), change password, delete, test login. **Writes require admin mode.** |
 | **Info** | **Security check**, **P2P / QR code**, version, log search with CSV export, online users, HDD usage |
 
 Look and feel follow the original GUI: charcoal background, silver tabs, orange selected menu item,
@@ -69,6 +69,22 @@ The nvrweb window has a small menu (type a letter, then Enter):
 
 The web page shows a **READ-ONLY** / **ADMIN until HH:MM** badge and updates by itself.
 The web UI can never switch itself to admin; only someone at the PC running nvrweb can.
+
+## User management
+
+**Setup → System → Users** (changes need admin mode):
+
+- **Add user** – name, password (min. 8 chars), group, permissions. *View only* ticks just live view and playback.
+- **Edit** – group, permissions, memo. **Password** – needs the user's current password (the recorder enforces it).
+- **Test login** – checks a password by logging in once and out again (counts toward the 5-attempt lockout).
+- **Delete** – not possible for the user you are logged in as (blocked in the UI and by the server) or reserved accounts.
+- Passwords are sent hashed exactly like the original interface (`MD5(user:"Login to <SN>":password)` for
+  `Default`, or `OldDigest`), chosen from `magicBox.getProductDefinition Encryption`.
+- Firmware that requires the encrypted channel (`Security.getEncryptInfo` returns a public key) is detected and
+  user changes are disabled with a message (use the original interface there).
+- Every change is audited with the target user name; passwords and hashes are never logged.
+
+Tip: create a *View only* user for daily use and keep `admin` for maintenance.
 
 ## Configuration
 
@@ -114,8 +130,8 @@ it installs the update and restarts by itself. `update-nvrweb.cmd` does the same
 | Exposure | Listens on `127.0.0.1` by default. When bound wider, only loopback/private (LAN) clients plus `allow` CIDRs are served; HTTPS turns on automatically |
 | Browser | Host header allowlist (anti DNS-rebinding), Origin and `Sec-Fetch-Site` checks, `X-Request` header required on POST (CSRF), strict CSP (`default-src 'none'`, no inline script/style), `X-Frame-Options: DENY`, `nosniff`, `no-referrer` |
 | Login | Only the normal web login is relayed (`clientType Dahua3.0-Web3.0`, fixed field set, phase 2 only after a recorded challenge). Blocks `NetKeyboard`/`Loopback` tricks used by CVE-2021-33044/33045. 10 login requests/min per client |
-| API | `/RPC2` only for sessions that logged in through nvrweb, **bound to the client IP**, 15 min idle expiry, method **allowlist** (no user/password management, no `system.multicall`, no arbitrary CGI) |
-| Write actions | **Read-only by default**; `configManager.setConfig`, `global.setCurrentTime`, `magicBox.reboot` only in admin mode |
+| API | `/RPC2` only for sessions that logged in through nvrweb, **bound to the client IP**, 15 min idle expiry, method **allowlist** (no `system.multicall`, no `Security.*` writes, no arbitrary CGI) |
+| Write actions | **Read-only by default**; config changes, clock, reboot and user management (`userManager.addUser/modifyUser/deleteUser/modifyPassword*`) only in admin mode; deleting your own user is refused server-side |
 | Video | go2rtc runs as a child on `127.0.0.1` with an in-memory config: no RTSP/WebRTC/SRTP/RTMP listeners, nothing on disk, API not exposed. Only random stream names issued to the session can be played |
 | Credentials | The password is never stored in the browser or on disk. It is sent once after login, **verified against the login hash**, and kept in memory only for RTSP |
 | Browser auth popups | `WWW-Authenticate` is stripped from relayed responses, so the recorder can never trigger a browser login prompt |
@@ -199,8 +215,9 @@ The web UI (`web/`) is embedded into the binary.
 | File | Purpose |
 |---|---|
 | `mock_recorder.py` | Fake RPC2 recorder on `127.0.0.1:18080` (login challenge, configs, recordings, events). `NOTIFY=0/1`, `LEGACY_401=1` switch event modes |
-| `security_test.py` | 40 checks: login filtering, CVE bypass attempts, session/IP binding, allowlist, CSRF, DNS rebinding, go2rtc exposure, injection, limits, read-only |
+| `security_test.py` | 42 checks: login filtering, CVE bypass attempts, session/IP binding, allowlist, CSRF, DNS rebinding, go2rtc exposure, injection, limits, read-only |
 | `ui_test.py` | Logs in and walks every page, captures console/CSP errors (pass base URL as argument) |
+| `users_test.py` | Add / test login / change password / edit / delete, self-delete guard (nvrweb with `-admin`) |
 | `p2p_test.py`, `console_test.py` | QR page (decode with OpenCV) and console admin toggle |
 
 ```bash

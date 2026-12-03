@@ -59,7 +59,7 @@ import (
 var webFS embed.FS
 
 const (
-	version          = "3.3"
+	version          = "3.4"
 	clientType       = "Dahua3.0-Web3.0"
 	sessionIdle      = 15 * time.Minute
 	maxBody          = 256 << 10
@@ -80,11 +80,15 @@ var readMethods = map[string]bool{
 	"magicBox.getCPUUsage": true, "magicBox.get2DCode": true,
 	"devStorage.getAllNames": true, "devStorage.factory.instance": true, "devStorage.getDeviceInfo": true, "devStorage.destroy": true,
 	"userManager.getUserInfoAll": true, "userManager.getActiveUserInfoAll": true,
+	"userManager.getUserInfo": true, "userManager.getGroupInfoAll": true, "userManager.getAuthorityList": true,
+	"Security.getEncryptInfo": true, "magicBox.getProductDefinition": true,
 }
 
 // only with -admin
 var writeMethods = map[string]bool{
 	"configManager.setConfig": true, "global.setCurrentTime": true, "magicBox.factory.instance": true, "magicBox.reboot": true,
+	"userManager.addUser": true, "userManager.modifyUser": true, "userManager.deleteUser": true,
+	"userManager.modifyPassword": true, "userManager.modifyPasswordByType": true,
 }
 
 // admin mode: permanent with -admin, or switched on from the console for a limited time
@@ -615,6 +619,20 @@ func (s *server) rpc(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"result": false, "error": map[string]any{"code": 287637504, "message": "Invalid session"}})
 		return
 	}
+	var target struct {
+		Name string `json:"name"`
+		User struct {
+			Name string `json:"Name"`
+		} `json:"user"`
+	}
+	json.Unmarshal(req.Params, &target)
+	if target.Name == "" {
+		target.Name = target.User.Name
+	}
+	if req.Method == "userManager.deleteUser" && strings.EqualFold(target.Name, x.user) {
+		writeJSON(w, map[string]any{"result": false, "error": map[string]any{"code": 403, "message": "You cannot delete the user you are logged in as"}})
+		return
+	}
 	if writeMethods[req.Method] {
 		if !isAdmin() {
 			auditf("BLOCKED (read-only) %s by %s from %s", req.Method, x.user, r.RemoteAddr)
@@ -636,10 +654,13 @@ func (s *server) rpc(w http.ResponseWriter, r *http.Request) {
 		delete(sessions.m, id)
 		sessions.mu.Unlock()
 		auditf("LOGOUT user=%s from %s", x.user, r.RemoteAddr)
-	case "configManager.setConfig", "global.setCurrentTime", "magicBox.reboot":
-		var p struct{ Name string }
-		json.Unmarshal(req.Params, &p)
-		auditf("CHANGE %s %s by %s from %s -> %s", req.Method, p.Name, x.user, r.RemoteAddr, strconv.Itoa(resp.StatusCode))
+	case "configManager.setConfig", "global.setCurrentTime", "magicBox.reboot",
+		"userManager.addUser", "userManager.modifyUser", "userManager.deleteUser", "userManager.modifyPassword", "userManager.modifyPasswordByType":
+		var res struct {
+			Result bool `json:"result"`
+		}
+		json.Unmarshal(rb, &res)
+		auditf("CHANGE %s %s by %s from %s -> result=%t", req.Method, target.Name, x.user, r.RemoteAddr, res.Result)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

@@ -1,10 +1,18 @@
-import json, hashlib, time, threading
+import json, hashlib, time, threading, os
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 USER, PASS, REALM, RANDOM = 'admin', 'p@ss#1', 'Login to TESTSERIAL0001X', '123456789'
-SESSION = 'a1b2c3'
+SESSIONS = set()  # one id per login, like the real recorder
+import secrets
 M = lambda s: hashlib.md5(s.encode()).hexdigest().upper()
 EXPECT = M(f"{USER}:{RANDOM}:{M(f'{USER}:{REALM}:{PASS}')}")
+# user store: name -> HA1 = MD5(name:realm:password), like the recorder keeps it
+AUTH_ALL = ['AuthUserMag', 'AuthSysCfg', 'AuthSysInfo', 'AuthManuCtr', 'AuthBackup', 'AuthStoreCfg'] + [f'{k}_{c:02d}' for k in ('Monitor', 'Replay', 'PTZ') for c in range(1, 5)]
+GROUPS = [{"Id": 1, "Name": "admin", "AuthorityList": AUTH_ALL, "Memo": "administrator group"},
+          {"Id": 2, "Name": "user", "AuthorityList": [a for a in AUTH_ALL if a.startswith(('Monitor', 'Replay', 'AuthSysInfo'))], "Memo": "user group"}]
+USERS = {"admin": {"Id": 1, "Name": "admin", "Group": "admin", "AuthorityList": AUTH_ALL, "Memo": "admin", "Reserved": True, "Sharable": True, "_ha1": M(f'admin:{REALM}:{PASS}')},
+         "888888": {"Id": 2, "Name": "888888", "Group": "admin", "AuthorityList": AUTH_ALL, "Memo": "legacy", "Reserved": False, "Sharable": True, "_ha1": M(f'888888:{REALM}:888888')}}
+pub = lambda u: {k: v for k, v in u.items() if not k.startswith('_')}
 calls = []
 
 def files(ch):
@@ -25,10 +33,14 @@ class H(BaseHTTPRequestHandler):
         calls.append(m)
         if self.path == '/RPC2_Login':
             if not p.get('password'):
-                return self.send({"id": rid, "result": False, "session": SESSION, "error": {"code": 268632079, "message": "Component error: login challenge!"}, "params": {"encryption": "Default", "realm": REALM, "random": RANDOM}})
-            ok = p['password'] == EXPECT and p['userName'] == USER
-            return self.send({"id": rid, "result": ok, "session": SESSION, **({} if ok else {"error": {"code": 268632085, "message": "wrong password"}})})
-        if body.get('session') != SESSION:
+                sid = secrets.token_hex(4); SESSIONS.add(sid)
+                return self.send({"id": rid, "result": False, "session": sid, "error": {"code": 268632079, "message": "Component error: login challenge!"}, "params": {"encryption": "Default", "realm": REALM, "random": RANDOM}})
+            u = USERS.get(p['userName'])
+            ok = bool(u) and p['password'] == M(f"{p['userName']}:{RANDOM}:{u['_ha1']}")
+            if not ok: SESSIONS.discard(body.get('session'))
+            return self.send({"id": rid, "result": ok, "session": body.get('session'), **({} if ok else {"error": {"code": 268632085, "message": "wrong password"}})})
+        if m == 'global.logout': SESSIONS.discard(body.get('session'))
+        if body.get('session') not in SESSIONS and m != 'global.logout':
             return self.send({"id": rid, "result": False, "error": {"code": 287637504, "message": "Invalid session"}})
         if m == 'configManager.getConfig':
             n = p['name']
@@ -48,9 +60,37 @@ class H(BaseHTTPRequestHandler):
             'magicBox.getSystemInfo': {"processor": "ST7108", "updateSerial": "XVR5x04-S2"}, 'global.getCurrentTime': {"time": time.strftime('%Y-%m-%d %H:%M:%S')},
             'log.startFind': {"token": 5}, 'log.doSeekFind': {"found": 2, "items": [{"Time": "2026-12-01 17:00:00", "Type": "Login", "User": "admin", "Detail": {"Address": "192.168.0.2"}}, {"Time": "2026-12-01 16:00:00", "Type": "Reboot", "User": "System"}]},
             'userManager.getActiveUserInfoAll': {"users": [{"Name": "admin", "Group": "admin", "ClientType": "Web3.0", "ClientAddress": "192.168.0.2", "LoginTime": "2026-12-01 17:40:00"}]},
-            'userManager.getUserInfoAll': {"users": [{"Name": "admin", "Group": "admin", "Reserved": True}, {"Name": "viewer", "Group": "user"}]},
+            'userManager.getUserInfoAll': {"users": [pub(u) for u in USERS.values()]},
+            'userManager.getGroupInfoAll': {"group": GROUPS},
+            'userManager.getAuthorityList': {"authorities": AUTH_ALL},
+            'magicBox.getProductDefinition': {"definition": "Default"},
+            'Security.getEncryptInfo': {"asymmetric": "RSA", "pub": "N:AB,E:010001"} if os.environ.get('ENC_PUB') else {"asymmetric": "RSA"},
             'devStorage.getAllNames': ["/dev/sda"], 'devStorage.getDeviceInfo': {"device": {"Name": "/dev/sda", "State": "Success", "Module": "WDC WD10PURX", "Detail": [{"Path": "/dev/sda1", "TotalBytes": 1e12, "UsedBytes": 9.2e11}]}},
         }
+        err = lambda msg, code=268894211: self.send({"id": rid, "result": False, "error": {"code": code, "message": msg}})
+        if m == 'userManager.addUser':
+            u = dict(p['user'])
+            if u['Name'] in USERS: return err('user exists')
+            g = next((g for g in GROUPS if g['Name'] == u['Group']), None)
+            if not g or not set(u['AuthorityList']) <= set(g['AuthorityList']): return err('authority not in group')
+            if len(u.get('Password', '')) != 32: return err('bad password format')
+            u['_ha1'] = u.pop('Password'); u['Id'] = len(USERS) + 10; USERS[u['Name']] = u
+            return self.send({"id": rid, "result": True})
+        if m == 'userManager.modifyUser':
+            u = USERS.get(p['name'])
+            if not u: return err('no user')
+            for k in ('Group', 'AuthorityList', 'Memo'): u[k] = p['user'][k]
+            return self.send({"id": rid, "result": True})
+        if m == 'userManager.deleteUser':
+            u = USERS.get(p['name'])
+            if not u or u['Reserved']: return err('cannot delete')
+            del USERS[p['name']]; return self.send({"id": rid, "result": True})
+        if m == 'userManager.modifyPasswordByType':
+            u = USERS.get(p['name'])
+            old_default = p['pwdOld'][:32]
+            if not u or old_default != u['_ha1']: return err('old password wrong', 268632086)
+            if len(p['pwd']) != 32: return err('bad password format')
+            u['_ha1'] = p['pwd']; return self.send({"id": rid, "result": True})
         if m == 'devStorage.factory.instance': return self.send({"id": rid, "result": 888})
         if m in simple: return self.send({"id": rid, "result": True, "params": simple[m]})
         return self.send({"id": rid, "result": True, "params": None})
