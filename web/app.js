@@ -143,26 +143,29 @@ function loadPlayer() {
       oninit() { super.oninit(); this.video.controls = false; this.video.muted = true; }
       onconnect() {
         const ok = super.onconnect();
-        this.settled = false;
         // registered before go2rtc's own handler, so fragments are fixed before they reach MSE
-        if (ok && S.smooth) { const st = {}; this.ws.addEventListener('message', ev => { if (typeof ev.data !== 'string') retime(ev.data, st); }); }
+        if (ok && S.smooth) {
+          const st = {}; this.ws.addEventListener('message', ev => { if (typeof ev.data !== 'string') retime(ev.data, st); });
+          if (!this.waitHooked) { this.waitHooked = true; this.video.addEventListener('waiting', () => S.smooth && !this.holdTID && this.rebuffer()); }
+          this.rebuffer();
+        }
         return ok;
       }
-      updatePlayback() {
-        if (!S.smooth) return super.updatePlayback();
-        const sb = this.sourceBuffer, r = sb.buffered, v = this.video;
-        if (!r.length) return;
-        const start = r.start(0), end = r.end(r.length - 1);
-        const cutoff = Math.max(end - 30, Math.min(end, v.currentTime) - 15);
-        if (cutoff > start + 5) { sb.remove(start, cutoff); return; }
-        this.mediaSource.setLiveSeekableRange(start, end);
-        if (v.paused || v.seeking) return;
-        for (let i = 0; i < r.length; i++) { if (v.currentTime < r.start(i)) { v.currentTime = r.start(i); break; } if (v.currentTime < r.end(i)) break; }
-        const gap = end - v.currentTime;
-        if (!this.settled) { v.playbackRate = gap >= JITTER ? 1 : 0.25; this.settled = gap >= JITTER; return; } // build the buffer once
-        if (gap > JITTER + 4) v.currentTime = end - JITTER;      // far behind (tab was hidden): jump
-        else if (gap > JITTER + 1) v.playbackRate = 1.05;         // drift: catch up gently
-        else if (gap < JITTER + 0.2) v.playbackRate = 1;
+      // go2rtc keeps only ~0.3 s buffered (its catch-up kicks in above 2 s). With Smooth playback we hold the
+      // video paused until JITTER seconds are buffered, and do it again after any underrun ('waiting').
+      rebuffer() {
+        const v = this.video;
+        clearInterval(this.holdTID); this.holdTID = 0;
+        if (!S.smooth) return;
+        this.holdTID = setInterval(() => {
+          if (!this.isConnected || !this.ws) { clearInterval(this.holdTID); this.holdTID = 0; return; }
+          const b = v.buffered; if (!b.length) return;
+          const s0 = b.start(b.length - 1);
+          if (v.currentTime < s0) v.currentTime = s0; // stuck before the data (e.g. after a reconnect)
+          const gap = b.end(b.length - 1) - v.currentTime;
+          if (gap < JITTER) { if (!v.paused) v.pause(); }
+          else { clearInterval(this.holdTID); this.holdTID = 0; v.play().catch(() => { }); }
+        }, 100);
       }
     }
     if (!customElements.get('nvr-video')) customElements.define('nvr-video', NvrVideo);
@@ -172,8 +175,8 @@ function loadPlayer() {
 // Smooth playback. The recorder stamps frames unevenly (1-80 ms apart instead of a steady 40 ms), and the
 // browser shows each frame exactly at its stamp, which reads as micro-stutter, worst at 1080p. retime()
 // rewrites each fMP4 fragment's decode time (tfdt) and duration (tfhd) to an even cadence that follows the
-// source's average frame rate, and the player keeps JITTER seconds of video buffered to absorb late frames.
-const JITTER = 1.0;
+// source's average frame rate, and the player holds playback until JITTER seconds are buffered to absorb late frames.
+const JITTER = 1.2;
 function retime(buf, st) {
   try {
     const d = new DataView(buf); let tf = -1, ver = 0, durPos = -1;
@@ -192,12 +195,15 @@ function retime(buf, st) {
     walk(0, buf.byteLength);
     if (tf < 0) return; // init segment
     const r = ver ? Number(d.getBigUint64(tf)) : d.getUint32(tf);
-    if (st.out == null) { st.out = r; st.last = r; st.hist = []; st.n = 0; }
-    if (st.n++) { st.hist.push(r - st.last); if (st.hist.length > 100) st.hist.shift(); }
-    st.last = r;
+    if (st.out == null) { st.out = r; st.off = 0; st.last = r; st.hist = []; st.n = 0; }
+    const diff = r - st.last; st.last = r;
+    if (st.n++ && Math.abs(diff) < 45000) { st.hist.push(diff); if (st.hist.length > 100) st.hist.shift(); }
     const est = st.hist.length >= 25 ? st.hist.reduce((a, b) => a + b, 0) / st.hist.length : 3600; // 3600 = 40 ms @ 90 kHz
-    if (Math.abs(r - st.out) > 45000) st.out = r;  // >0.5 s off (gap in the source): resync
-    const out = st.out, dur = Math.round(Math.max(est * 0.8, Math.min(est * 1.2, est + (r - out) * 0.05)));
+    // A jump of >0.5 s in the source stamps while frames keep arriving is a discontinuity, not missing video:
+    // absorb it into an offset so the output timeline stays gap-free.
+    let rr = r - st.off;
+    if (Math.abs(rr - st.out) > 45000) { st.off += rr - st.out; rr = st.out; }
+    const out = st.out, dur = Math.round(Math.max(est * 0.8, Math.min(est * 1.2, est + (rr - out) * 0.05)));
     if (ver) d.setBigUint64(tf, BigInt(out)); else d.setUint32(tf, out);
     if (durPos >= 0) d.setUint32(durPos, dur);
     st.out = out + dur;

@@ -59,7 +59,7 @@ import (
 var webFS embed.FS
 
 const (
-	version          = "3.6"
+	version          = "3.7"
 	clientType       = "Dahua3.0-Web3.0"
 	sessionIdle      = 15 * time.Minute
 	maxBody          = 256 << 10
