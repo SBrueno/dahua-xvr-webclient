@@ -1171,6 +1171,7 @@ $('#loginForm').addEventListener('submit', async e => {
 
 (async () => {
   try { S.info = await (await fetch('/app/info')).json(); } catch { }
+  $('#lgVer').textContent = S.info.version ? `nvrweb ${S.info.version}` : '';
   const saved = JSON.parse(sessionStorage.getItem('nvr') || 'null');
   if (saved?.session) {
     Object.assign(S, saved); if (S.smooth === undefined) S.smooth = true;
