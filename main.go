@@ -59,7 +59,7 @@ import (
 var webFS embed.FS
 
 const (
-	version          = "3.5"
+	version          = "3.6"
 	clientType       = "Dahua3.0-Web3.0"
 	sessionIdle      = 15 * time.Minute
 	maxBody          = 256 << 10
@@ -82,6 +82,7 @@ var readMethods = map[string]bool{
 	"userManager.getUserInfoAll": true, "userManager.getActiveUserInfoAll": true,
 	"userManager.getUserInfo": true, "userManager.getGroupInfoAll": true, "userManager.getAuthorityList": true,
 	"Security.getEncryptInfo": true, "magicBox.getProductDefinition": true,
+	"LogicDeviceManager.getCameraState": true,
 }
 
 // only with -admin

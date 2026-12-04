@@ -73,7 +73,7 @@ function authHash(u, p, enc, realm, random) {
 }
 
 // ---------------------------------------------------------------- RPC
-const S = { session: null, user: '', stream: 2, channels: [], page: null, info: { admin: false, tls: false, version: '' } };
+const S = { session: null, user: '', stream: 2, smooth: true, channels: [], page: null, info: { admin: false, tls: false, version: '' } };
 const ro = () => !S.info.admin;
 const roTitle = 'Read-only mode – type "a" in the nvrweb console window to enable admin mode';
 let reqId = 1;
@@ -121,7 +121,7 @@ async function login(user, pass) {
   return true;
 }
 
-function saveSession() { sessionStorage.setItem('nvr', JSON.stringify({ session: S.session, user: S.user, stream: S.stream })); } // password is never stored in the browser
+function saveSession() { sessionStorage.setItem('nvr', JSON.stringify({ session: S.session, user: S.user, stream: S.stream, smooth: S.smooth })); } // password is never stored in the browser
 let kaTimer = null;
 function sessionLost() {
   if (!S.session) return;
@@ -139,11 +139,69 @@ function loadPlayer() {
     try { ({ VideoRTC } = await import('/go2rtc/video-rtc.js')); }
     catch (e) { playerLoading = null; throw new Error('go2rtc is not running (cannot load player)'); }
     class NvrVideo extends VideoRTC {
+      constructor() { super(); this.media = 'video'; } // video only: tiles are muted anyway
       oninit() { super.oninit(); this.video.controls = false; this.video.muted = true; }
+      onconnect() {
+        const ok = super.onconnect();
+        this.settled = false;
+        // registered before go2rtc's own handler, so fragments are fixed before they reach MSE
+        if (ok && S.smooth) { const st = {}; this.ws.addEventListener('message', ev => { if (typeof ev.data !== 'string') retime(ev.data, st); }); }
+        return ok;
+      }
+      updatePlayback() {
+        if (!S.smooth) return super.updatePlayback();
+        const sb = this.sourceBuffer, r = sb.buffered, v = this.video;
+        if (!r.length) return;
+        const start = r.start(0), end = r.end(r.length - 1);
+        const cutoff = Math.max(end - 30, Math.min(end, v.currentTime) - 15);
+        if (cutoff > start + 5) { sb.remove(start, cutoff); return; }
+        this.mediaSource.setLiveSeekableRange(start, end);
+        if (v.paused || v.seeking) return;
+        for (let i = 0; i < r.length; i++) { if (v.currentTime < r.start(i)) { v.currentTime = r.start(i); break; } if (v.currentTime < r.end(i)) break; }
+        const gap = end - v.currentTime;
+        if (!this.settled) { v.playbackRate = gap >= JITTER ? 1 : 0.25; this.settled = gap >= JITTER; return; } // build the buffer once
+        if (gap > JITTER + 4) v.currentTime = end - JITTER;      // far behind (tab was hidden): jump
+        else if (gap > JITTER + 1) v.playbackRate = 1.05;         // drift: catch up gently
+        else if (gap < JITTER + 0.2) v.playbackRate = 1;
+      }
     }
     if (!customElements.get('nvr-video')) customElements.define('nvr-video', NvrVideo);
     VideoClass = customElements.get('nvr-video');
   })();
+}
+// Smooth playback. The recorder stamps frames unevenly (1-80 ms apart instead of a steady 40 ms), and the
+// browser shows each frame exactly at its stamp, which reads as micro-stutter, worst at 1080p. retime()
+// rewrites each fMP4 fragment's decode time (tfdt) and duration (tfhd) to an even cadence that follows the
+// source's average frame rate, and the player keeps JITTER seconds of video buffered to absorb late frames.
+const JITTER = 1.0;
+function retime(buf, st) {
+  try {
+    const d = new DataView(buf); let tf = -1, ver = 0, durPos = -1;
+    const walk = (s, e) => {
+      for (let o = s; o + 8 <= e;) {
+        const sz = d.getUint32(o), ty = d.getUint32(o + 4); if (sz < 8) return;
+        if (ty === 0x6d6f6f66 || ty === 0x74726166) walk(o + 8, o + sz);                 // moof, traf
+        else if (ty === 0x74666474) { tf = o + 12; ver = d.getUint8(o + 8); }            // tfdt
+        else if (ty === 0x74666864) {                                                     // tfhd
+          const fl = d.getUint32(o + 8) & 0xffffff; let q = o + 16;
+          if (fl & 1) q += 8; if (fl & 2) q += 4; if (fl & 8) durPos = q;
+        }
+        o += sz;
+      }
+    };
+    walk(0, buf.byteLength);
+    if (tf < 0) return; // init segment
+    const r = ver ? Number(d.getBigUint64(tf)) : d.getUint32(tf);
+    if (st.out == null) { st.out = r; st.last = r; st.hist = []; st.n = 0; }
+    if (st.n++) { st.hist.push(r - st.last); if (st.hist.length > 100) st.hist.shift(); }
+    st.last = r;
+    const est = st.hist.length >= 25 ? st.hist.reduce((a, b) => a + b, 0) / st.hist.length : 3600; // 3600 = 40 ms @ 90 kHz
+    if (Math.abs(r - st.out) > 45000) st.out = r;  // >0.5 s off (gap in the source): resync
+    const out = st.out, dur = Math.round(Math.max(est * 0.8, Math.min(est * 1.2, est + (r - out) * 0.05)));
+    if (ver) d.setBigUint64(tf, BigInt(out)); else d.setUint32(tf, out);
+    if (durPos >= 0) d.setUint32(durPos, dur);
+    st.out = out + dur;
+  } catch { }
 }
 async function appPost(url, body) {
   const r = await fetch(url, { method: 'POST', headers: { 'X-Request': 'JSON', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -275,7 +333,7 @@ pages.preview = () => {
   hosts(); pageHost.hidden = true; pageHost.innerHTML = ''; pvHost.hidden = false;
   const n = S.channels.length;
   if (!pv.ui) {
-    pv.layout = n <= 1 ? 1 : n <= 4 ? 4 : 9;
+    pv.layout = n <= 1 ? 1 : 4;
     const grid = h('div', { class: 'vgrid' });
     const layBtns = [1, 4, 9].map(k => h('button', { class: 'btn ibtn' + (pv.layout === k ? ' on' : ''), title: `${k} window(s)`, onclick: () => setLayout(k) }, k === 1 ? '▣' : k === 4 ? '⊞' : '⋮⋮'));
     const bar = h('div', { class: 'vbar' },
@@ -286,7 +344,7 @@ pages.preview = () => {
       h('span', { class: 'time', id: 'pvTime' }));
     pvHost.innerHTML = ''; pvHost.append(h('div', { class: 'vwrap' }, grid, bar));
     pv.ui = { grid, layBtns };
-    if (!pv.map.some(Boolean)) pv.map = S.channels.slice(0, pv.layout).map((_, i) => i + 1);
+    if (!pv.map.some(Boolean)) pv.map = liveChans(pv.layout);
     build();
   } else if (!pv.map.some(Boolean)) {
     openAll(); // nothing open: load the first channels automatically
@@ -305,8 +363,10 @@ pages.preview = () => {
     const streamSel = h('select', { onchange: e => { S.stream = +e.target.value; saveSession(); reopenAll(); } },
       h('option', { value: 2 }, 'Auto (sub in grid, main when maximised)'), h('option', { value: 0 }, 'Main stream'), h('option', { value: 1 }, 'Sub stream (low bandwidth)'));
     streamSel.value = S.stream;
+    const smooth = h('input', { type: 'checkbox', onchange: e => { S.smooth = e.target.checked; saveSession(); reopenAll(); } }); smooth.checked = S.smooth;
     side(h('div', { class: 'side-h' }, 'CHANNELS'), list,
       h('div', { class: 'side-box' }, h('label', {}, 'Stream type'), streamSel,
+        h('label', { class: 'chk2', title: 'Evens out frame timing and keeps ~1 s of video buffered. Turn off for minimum delay.' }, smooth, ' Smooth playback (+1 s delay)'),
         h('label', {}, 'Tips'), h('div', { class: 'muted', style: 'color:#aaa' }, 'Click a channel to open/close it. Double-click a window to maximise. Mouse wheel = digital zoom, drag to pan. Video keeps running while you use other pages.')));
   }
   function build() {
@@ -316,7 +376,16 @@ pages.preview = () => {
     pv.tiles = Array.from({ length: pv.layout }, (_, i) => {
       const t = makeTile(grid, i);
       t.addEventListener('click', () => { pv.sel = i; pv.tiles.forEach(x => x.classList.toggle('sel', x === t)); });
-      t.addEventListener('dblclick', () => { if (pv.layout === 1) { setLayout(pv.prev || 4); } else { pv.prev = pv.layout; const ch = pv.map[i]; pv.map = ch ? [ch] : []; setLayout(1, true); } });
+      t.addEventListener('dblclick', () => {
+        if (pv.layout === 1) {
+          // restore the grid exactly as it was before maximising
+          const back = pv.prev || { layout: 4, map: liveChans(4) }; pv.prev = null;
+          pv.map = back.map.slice(); setLayout(back.layout, true);
+        } else {
+          const ch = pv.map[i]; if (!ch) return;
+          pv.prev = { layout: pv.layout, map: pv.map.slice() }; pv.map = [ch]; setLayout(1, true);
+        }
+      });
       return t;
     });
     gridLayout(grid, pv.layout);
@@ -336,11 +405,15 @@ pages.preview = () => {
     if (i < 0) i = pv.map.length < pv.layout ? pv.map.length : pv.sel;
     pv.map[i] = ch; play(i, ch); renderSide();
   }
-  function openAll() { pv.map = S.channels.slice(0, pv.layout).map((_, i) => i + 1); pv.tiles.forEach(tileStop); pv.map.forEach((ch, i) => play(i, ch)); renderSide(); }
+  function openAll() { pv.map = liveChans(pv.layout); pv.tiles.forEach(tileStop); pv.map.forEach((ch, i) => play(i, ch)); renderSide(); }
   function closeAll() { pv.tiles.forEach(tileStop); pv.map = []; renderSide(); }
   function reopenAll() { pv.map.forEach((ch, i) => ch && play(i, ch)); }
   function setLayout(k, keep) {
-    if (!keep && k < pv.layout) pv.map = pv.map.slice(0, k);
+    if (!keep) {
+      pv.prev = null;
+      if (k < pv.layout) pv.map = pv.map.slice(0, k);
+      else for (const ch of liveChans(k)) if (!pv.map.includes(ch)) { const j = pv.map.findIndex(c => !c); if (j >= 0) pv.map[j] = ch; else if (pv.map.length < k) pv.map.push(ch); }
+    }
     pv.layout = k; pv.ui.layBtns.forEach((b, j) => b.classList.toggle('on', [1, 4, 9][j] === k)); build();
   }
 };
@@ -1036,8 +1109,15 @@ async function loadChannels() {
   let names = [];
   try { const t = (await rpcOk('configManager.getConfig', { name: 'ChannelTitle' })).params.table; names = t.map((x, i) => x.Name || `CH${i + 1}`); } catch { }
   if (!names.length) names = ['CH1', 'CH2', 'CH3', 'CH4'];
-  S.channels = names.map(name => ({ name }));
+  S.channels = names.map(name => ({ name, live: true }));
+  // which channels actually have a camera (IP channels without a device report "Empty")
+  try {
+    const st = (await rpcOk('LogicDeviceManager.getCameraState', { uniqueChannels: [-1] })).params?.states || [];
+    st.forEach(x => { const c = S.channels[x.channel]; if (c) c.live = !/empty|unconnect/i.test(x.connectionState || ''); });
+    if (!S.channels.some(c => c.live)) S.channels.forEach(c => c.live = true);
+  } catch { }
 }
+const liveChans = (k) => S.channels.map((c, i) => c.live ? i + 1 : 0).filter(Boolean).slice(0, k);
 function renderBadge() {
   const m = $('#modeBadge'), until = S.info.adminUntil ? new Date(S.info.adminUntil) : null;
   m.textContent = ro() ? 'READ-ONLY' : 'ADMIN' + (until ? ' until ' + pad(until.getHours()) + ':' + pad(until.getMinutes()) : '');
@@ -1087,7 +1167,7 @@ $('#loginForm').addEventListener('submit', async e => {
   try { S.info = await (await fetch('/app/info')).json(); } catch { }
   const saved = JSON.parse(sessionStorage.getItem('nvr') || 'null');
   if (saved?.session) {
-    Object.assign(S, saved);
+    Object.assign(S, saved); if (S.smooth === undefined) S.smooth = true;
     try { const r = await rpc('global.keepAlive', { timeout: 300, active: true }); if (r.result) return enterApp(); } catch { }
     S.session = null;
   }

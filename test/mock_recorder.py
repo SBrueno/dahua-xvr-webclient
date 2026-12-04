@@ -44,10 +44,12 @@ class H(BaseHTTPRequestHandler):
             return self.send({"id": rid, "result": False, "error": {"code": 287637504, "message": "Invalid session"}})
         if m == 'configManager.getConfig':
             n = p['name']
-            if n == 'ChannelTitle': t = [{"Name": x} for x in ['Garage', 'Vereda', 'Terraza', 'CH4']]
+            if n == 'ChannelTitle': t = [{"Name": x} for x in ['Garage', 'Vereda', 'Terraza', 'CH4', 'CH5']]
             elif n == 'MotionDetect': t = [{"Enable": i < 3, "Level": 3, "Region": [0, 0], "EventHandler": {"RecordEnable": True, "TimeSection": [["1 00:00:00-24:00:00"]]}} for i in range(4)]
             else: t = {"Name": n, "Enable": True, "Port": 37777, "Address": "192.168.0.220"}
             return self.send({"id": rid, "result": True, "params": {"table": t}})
+        if m == 'LogicDeviceManager.getCameraState':
+            return self.send({"id": rid, "result": True, "params": {"states": [{"channel": i, "connectionState": 'Connected' if i < 3 else 'Empty'} for i in range(5)]}})
         if m == 'configManager.setConfig': return self.send({"id": rid, "result": True, "params": {"options": []}})
         if m == 'mediaFileFind.factory.create': return self.send({"id": rid, "result": 777})
         if m == 'mediaFileFind.findFile':
