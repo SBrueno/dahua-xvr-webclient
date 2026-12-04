@@ -73,7 +73,7 @@ function authHash(u, p, enc, realm, random) {
 }
 
 // ---------------------------------------------------------------- RPC
-const S = { session: null, user: '', stream: 0, channels: [], page: null, info: { admin: false, tls: false, version: '' } };
+const S = { session: null, user: '', stream: 2, channels: [], page: null, info: { admin: false, tls: false, version: '' } };
 const ro = () => !S.info.admin;
 const roTitle = 'Read-only mode – type "a" in the nvrweb console window to enable admin mode';
 let reqId = 1;
@@ -126,7 +126,7 @@ let kaTimer = null;
 function sessionLost() {
   if (!S.session) return;
   S.session = null; sessionStorage.removeItem('nvr'); clearInterval(kaTimer);
-  stopAllVideo(); stopEvents();
+  stopAllVideo(true); stopEvents();
   $('#main').hidden = true; $('#login').hidden = false;
   $('#lgMsg').textContent = 'Session expired, please log in again.';
 }
@@ -232,7 +232,19 @@ const chName = ch => S.channels[ch - 1]?.name || `CH${ch}`;
 // ---------------------------------------------------------------- pages
 const pages = {};
 let pageCleanup = null;
-function stopAllVideo() { document.querySelectorAll('.tile').forEach(tileStop); }
+// #content holds two hosts: the Preview grid (kept alive across page changes) and the current page
+let pvHost = null, pageHost = null;
+function hosts() {
+  if (pageHost?.isConnected) return;
+  const c = $('#content'); c.innerHTML = '';
+  pvHost = h('div', { class: 'host' }); pageHost = h('div', { class: 'host' });
+  c.append(pvHost, pageHost);
+}
+// stops page videos; Preview keeps streaming in the background unless all=true (logout)
+function stopAllVideo(all = false) {
+  pageHost?.querySelectorAll('.tile').forEach(tileStop);
+  if (all) { pvHost?.querySelectorAll('.tile').forEach(tileStop); if (pvHost) pvHost.innerHTML = ''; pv.ui = null; pv.map = []; }
+}
 function side(...items) { const s = $('#side'); s.innerHTML = ''; s.append(...items); }
 function sideMenu(title, items, onPick, active) {
   const wrap = h('div', {}, h('div', { class: 'side-h' }, title));
@@ -243,9 +255,8 @@ function sideMenu(title, items, onPick, active) {
   return wrap;
 }
 function content(title, ...kids) {
-  const c = $('#content'); c.innerHTML = '';
-  if (title) c.append(h('div', { class: 'ptitle' }, title));
-  c.append(...kids);
+  hosts(); pvHost.hidden = true; pageHost.hidden = false; pageHost.innerHTML = '';
+  put(pageHost, title ? h('div', { class: 'ptitle' }, title) : null, ...kids);
 }
 function showPage(name) {
   if (name === 'logout') return logout();
@@ -258,36 +269,49 @@ function showPage(name) {
 }
 
 // ---------- PREVIEW
-const pv = { layout: 4, tiles: [], sel: 0, map: [] };
+// The grid is built once and keeps playing while other pages are open, so coming back is instant.
+const pv = { layout: 4, tiles: [], sel: 0, map: [], ui: null };
 pages.preview = () => {
+  hosts(); pageHost.hidden = true; pageHost.innerHTML = ''; pvHost.hidden = false;
   const n = S.channels.length;
-  pv.layout = pv.layout || (n <= 1 ? 1 : n <= 4 ? 4 : 9);
-  const list = h('div');
-  const renderList = () => {
-    list.innerHTML = '';
+  if (!pv.ui) {
+    pv.layout = n <= 1 ? 1 : n <= 4 ? 4 : 9;
+    const grid = h('div', { class: 'vgrid' });
+    const layBtns = [1, 4, 9].map(k => h('button', { class: 'btn ibtn' + (pv.layout === k ? ' on' : ''), title: `${k} window(s)`, onclick: () => setLayout(k) }, k === 1 ? '▣' : k === 4 ? '⊞' : '⋮⋮'));
+    const bar = h('div', { class: 'vbar' },
+      h('button', { class: 'btn', onclick: () => openAll() }, 'Open all'), h('button', { class: 'btn', onclick: closeAll }, 'Close all'),
+      h('span', { class: 'sep' }), ...layBtns, h('span', { class: 'sep' }),
+      h('button', { class: 'btn', onclick: () => pv.tiles.forEach(t => t.player && snapshot(t, t.label)) }, 'Snapshot all'),
+      h('button', { class: 'btn', onclick: () => grid.requestFullscreen?.() }, 'Full screen'),
+      h('span', { class: 'time', id: 'pvTime' }));
+    pvHost.innerHTML = ''; pvHost.append(h('div', { class: 'vwrap' }, grid, bar));
+    pv.ui = { grid, layBtns };
+    if (!pv.map.some(Boolean)) pv.map = S.channels.slice(0, pv.layout).map((_, i) => i + 1);
+    build();
+  } else if (!pv.map.some(Boolean)) {
+    openAll(); // nothing open: load the first channels automatically
+  } else {
+    // revive any tile whose player was lost
+    pv.map.forEach((ch, i) => ch && !pv.tiles[i]?.player && play(i, ch));
+  }
+  renderSide();
+
+  function renderSide() {
+    const list = h('div');
     S.channels.forEach((c, i) => {
       const ch = i + 1, open = pv.map.includes(ch);
       list.append(h('div', { class: 'ch-item' + (open ? ' open' : ''), title: open ? 'Close' : 'Open', onclick: () => toggleCh(ch) }, h('span', { class: 'dot' }), c.name));
     });
-  };
-  const streamSel = h('select', { onchange: e => { S.stream = +e.target.value; saveSession(); reopenAll(); } },
-    h('option', { value: 0 }, 'Main stream'), h('option', { value: 1 }, 'Sub stream (low bandwidth)'));
-  streamSel.value = S.stream;
-  side(h('div', { class: 'side-h' }, 'CHANNELS'), list,
-    h('div', { class: 'side-box' }, h('label', {}, 'Stream type'), streamSel,
-      h('label', {}, 'Tips'), h('div', { class: 'muted', style: 'color:#aaa' }, 'Click a channel to open/close it. Double-click a window to maximise. Mouse wheel = digital zoom, drag to pan.')));
-
-  const grid = h('div', { class: 'vgrid' });
-  const layBtns = [1, 4, 9].map(n => h('button', { class: 'btn ibtn' + (pv.layout === n ? ' on' : ''), title: `${n} window(s)`, onclick: () => setLayout(n) }, n === 1 ? '▣' : n === 4 ? '⊞' : '⋮⋮'));
-  const bar = h('div', { class: 'vbar' },
-    h('button', { class: 'btn', onclick: openAll }, 'Open all'), h('button', { class: 'btn', onclick: closeAll }, 'Close all'),
-    h('span', { class: 'sep' }), ...layBtns, h('span', { class: 'sep' }),
-    h('button', { class: 'btn', onclick: () => pv.tiles.forEach(t => t.player && snapshot(t, t.label)) }, 'Snapshot all'),
-    h('button', { class: 'btn', onclick: () => grid.requestFullscreen?.() }, 'Full screen'),
-    h('span', { class: 'time', id: 'pvTime' }));
-  content(null, h('div', { class: 'vwrap' }, grid, bar));
-
+    const streamSel = h('select', { onchange: e => { S.stream = +e.target.value; saveSession(); reopenAll(); } },
+      h('option', { value: 2 }, 'Auto (sub in grid, main when maximised)'), h('option', { value: 0 }, 'Main stream'), h('option', { value: 1 }, 'Sub stream (low bandwidth)'));
+    streamSel.value = S.stream;
+    side(h('div', { class: 'side-h' }, 'CHANNELS'), list,
+      h('div', { class: 'side-box' }, h('label', {}, 'Stream type'), streamSel,
+        h('label', {}, 'Tips'), h('div', { class: 'muted', style: 'color:#aaa' }, 'Click a channel to open/close it. Double-click a window to maximise. Mouse wheel = digital zoom, drag to pan. Video keeps running while you use other pages.')));
+  }
   function build() {
+    const { grid } = pv.ui;
+    pv.tiles.forEach(tileStop);
     grid.innerHTML = '';
     pv.tiles = Array.from({ length: pv.layout }, (_, i) => {
       const t = makeTile(grid, i);
@@ -298,29 +322,27 @@ pages.preview = () => {
     gridLayout(grid, pv.layout);
     pv.map = pv.map.slice(0, pv.layout);
     pv.map.forEach((ch, i) => ch && play(i, ch));
-    renderList();
+    if (S.page === 'preview') renderSide();
   }
   async function play(i, ch) {
-    try { await tilePlay(pv.tiles[i], await liveStream(ch, S.stream), chName(ch), [h('button', { title: 'Close', onclick: e => { e.stopPropagation(); closeTile(i); } }, '✕')]); }
+    try { await tilePlay(pv.tiles[i], await liveStream(ch, S.stream === 2 ? (pv.layout > 1 ? 1 : 0) : S.stream), chName(ch), [h('button', { title: 'Close', onclick: e => { e.stopPropagation(); closeTile(i); } }, '✕')]); }
     catch (e) { toast(e.message, true); }
   }
-  function closeTile(i) { tileStop(pv.tiles[i]); pv.map[i] = null; renderList(); }
+  function closeTile(i) { tileStop(pv.tiles[i]); pv.map[i] = null; renderSide(); }
   function toggleCh(ch) {
     const at = pv.map.indexOf(ch);
     if (at >= 0) return closeTile(at);
     let i = pv.map[pv.sel] ? pv.map.findIndex((c, k) => !c && k < pv.layout) : pv.sel;
     if (i < 0) i = pv.map.length < pv.layout ? pv.map.length : pv.sel;
-    pv.map[i] = ch; play(i, ch); renderList();
+    pv.map[i] = ch; play(i, ch); renderSide();
   }
-  function openAll() { pv.map = S.channels.slice(0, pv.layout).map((_, i) => i + 1); pv.tiles.forEach(tileStop); pv.map.forEach((ch, i) => play(i, ch)); renderList(); }
-  function closeAll() { pv.tiles.forEach(tileStop); pv.map = []; renderList(); }
+  function openAll() { pv.map = S.channels.slice(0, pv.layout).map((_, i) => i + 1); pv.tiles.forEach(tileStop); pv.map.forEach((ch, i) => play(i, ch)); renderSide(); }
+  function closeAll() { pv.tiles.forEach(tileStop); pv.map = []; renderSide(); }
   function reopenAll() { pv.map.forEach((ch, i) => ch && play(i, ch)); }
-  function setLayout(n, keep) {
-    if (!keep && n < pv.layout) pv.map = pv.map.slice(0, n);
-    pv.layout = n; layBtns.forEach((b, k) => b.classList.toggle('on', [1, 4, 9][k] === n)); pv.tiles.forEach(tileStop); build();
+  function setLayout(k, keep) {
+    if (!keep && k < pv.layout) pv.map = pv.map.slice(0, k);
+    pv.layout = k; pv.ui.layBtns.forEach((b, j) => b.classList.toggle('on', [1, 4, 9][j] === k)); build();
   }
-  if (!pv.map.length) pv.map = S.channels.slice(0, pv.layout).map((_, i) => i + 1);
-  build();
 };
 
 // ---------- PLAYBACK

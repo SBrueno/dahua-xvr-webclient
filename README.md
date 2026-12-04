@@ -33,7 +33,7 @@ Other recorders with the same "WEB SERVICE" interface (Web 3.0 RPC2 API) will li
 
 | Page | What it does |
 |---|---|
-| **Preview** | 1/4/9 split, main or sub stream, open/close per channel, double-click to maximise, mouse-wheel **digital zoom** with drag-to-pan, snapshot to PNG, full screen |
+| **Preview** | 1/4/9 split, **Auto** stream (sub in the grid, main when maximised) or fixed main/sub, video keeps running while you use other pages and the first channels reopen automatically, open/close per channel, double-click to maximise, mouse-wheel **digital zoom** with drag-to-pan, snapshot to PNG, full screen |
 | **Playback** | Day search, 24 h **timeline per channel** (green regular, yellow motion, red alarm), zoom down to 30 min, click to play up to 4 channels together, ±30 s jumps, file list with `.dav` download |
 | **Alarm** | Live event list (motion, video loss, tampering, alarm input, storage…), filters, sound and **desktop notifications**, unread badge on the tab, CSV export |
 | **Setup** | Editor for the recorder's configuration tables (channel names, encode, motion, network, schedule…) with Default / Copy to all / Raw JSON, time sync with PC, reboot. **Users**: add, edit permissions (per channel live/playback/PTZ…), change password, delete, test login. **Writes require admin mode.** |
@@ -218,6 +218,7 @@ The web UI (`web/`) is embedded into the binary.
 | `security_test.py` | 42 checks: login filtering, CVE bypass attempts, session/IP binding, allowlist, CSRF, DNS rebinding, go2rtc exposure, injection, limits, read-only |
 | `ui_test.py` | Logs in and walks every page, captures console/CSP errors (pass base URL as argument) |
 | `users_test.py` | Add / test login / change password / edit / delete, self-delete guard (nvrweb with `-admin`) |
+| `preview_persist_test.py` | Preview keeps playing across pages, auto-reopens the first channels, Auto stream uses sub in grid |
 | `p2p_test.py`, `console_test.py` | QR page (decode with OpenCV) and console admin toggle |
 
 ```bash
@@ -247,6 +248,7 @@ update-nvrweb.cmd  one-click update/start helper
 |---|---|
 | `peer has been blocked! (locked 300s)` | Recorder lockout after failed logins. Wait 5 minutes without retrying (or power-cycle the recorder) |
 | Video tiles stay "connecting…" | go2rtc not found/running (see console), wrong RTSP port, or H.265 stream the browser can't decode – try **Sub stream** |
+| Grid video stutters / drops frames | Several 1080p main streams decoded at once; use **Auto** or **Sub stream**, and check the camera encode settings (25 fps, Smart Codec off) |
 | Alarm: "not available on this firmware" | The recorder only offers the legacy Digest-protected event stream |
 | Setup buttons greyed out | Read-only mode – type `a` in the console |
 | Browser warns about the certificate | Expected with HTTPS on the LAN; compare the fingerprint printed in the console |
